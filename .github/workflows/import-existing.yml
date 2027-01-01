@@ -1,0 +1,35 @@
+name: Transfer verified existing edition
+on:
+  push:
+    branches: [migration-control]
+    paths: ['.github/workflows/import-existing.yml']
+permissions:
+  contents: write
+concurrency:
+  group: azumakagami-existing-edition-transfer
+  cancel-in-progress: false
+jobs:
+  transfer:
+    if: github.ref == 'refs/heads/migration-control' && github.run_attempt == 1 && (github.repository == 'djnaoyaman/azumakagami' || github.repository == 'djnaoyaman/azumakagami-images-01' || github.repository == 'djnaoyaman/azumakagami-images-02' || github.repository == 'djnaoyaman/azumakagami-images-03')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Read fixed new-repository control files without credentials
+        env:
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          git init -q
+          git -c protocol.file.allow=never fetch --no-tags --depth=1 "https://github.com/$SOURCE_REPO.git" "$SOURCE_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          base64 -d transfer/plan.json.gz.b64 > transfer/plan.json.gz
+          printf '%s  %s\n' "$(cat transfer/plan-sha256.txt)" transfer/plan.json.gz | sha256sum --check --strict
+      - name: Verify fixed published source and write only signed import branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 transfer/import_existing.py transfer/plan.json.gz
