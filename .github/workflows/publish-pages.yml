@@ -1,0 +1,199 @@
+name: Publish frozen Azumakagami Pages
+on:
+  workflow_dispatch:
+    inputs:
+      approved_pr:
+        description: Merged pull request with an independent approval of its final head
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: azumakagami-initial-pages
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'djnaoyaman/azumakagami-images-03' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Verify signed main and independent approval, then package frozen files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_PR: ${{ inputs.approved_pr }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+          repo, head = (os.environ[key] for key in ("GITHUB_REPOSITORY", "GITHUB_SHA"))
+          number = os.environ["APPROVED_PR"]
+          workflow_path = ".github/workflows/publish-pages.yml"
+          control_paths = {"README.md", workflow_path}
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, request, response, code, message, headers, location):
+                  return None
+
+          opener = build_opener(ProxyHandler({}), NoRedirect())
+
+          def github(endpoint):
+              url = f"https://api.github.com/repos/{repo}/{endpoint}"
+              request = Request(url, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "Azumakagami Pages release",
+              })
+              with opener.open(request, timeout=30) as response:
+                  return json.load(response)
+
+          def is_oid(value):
+              return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+
+          require(is_oid(head) and re.fullmatch(r"[1-9][0-9]{0,9}", number), "Invalid approved PR or commit.")
+          ref = github("git/ref/heads/main")
+          require(ref["ref"] == "refs/heads/main" and ref["object"]["sha"] == head,
+                  "The dispatch does not match current main.")
+          commit = github(f"commits/{head}")
+          tree = commit["commit"]["tree"]["sha"]
+          signature = commit["commit"]["verification"]
+          require(commit["sha"] == head and is_oid(tree) and signature["verified"] is True
+                  and signature["reason"] == "valid", "The exact main commit must have a valid signature.")
+
+          pr = github(f"pulls/{number}")
+          review_head = pr["head"]["sha"]
+          require(pr["merged"] is True and pr["merge_commit_sha"] == head
+                  and pr["base"]["ref"] == "main" and pr["base"]["repo"]["full_name"] == repo
+                  and pr["head"]["ref"] == "import-existing-20270101"
+                  and pr["head"]["repo"]["full_name"] == repo and is_oid(review_head),
+                  "An approved, merged pull request must match this exact main commit.")
+          review_commit = github(f"commits/{review_head}")
+          require(review_commit["sha"] == review_head and review_commit["commit"]["tree"]["sha"] == tree,
+                  "Main differs from the reviewed pull-request tree.")
+          review_signature = review_commit["commit"]["verification"]
+          pushed_by = (review_commit.get("author") or {}).get("id")
+          require(type(pushed_by) is int and (review_commit.get("committer") or {}).get("login") == "web-flow"
+                  and review_signature["verified"] is True and review_signature["reason"] == "valid",
+                  "The final PR change must be a verified GitHub-authored commit.")
+          reviews = github(f"pulls/{number}/reviews?per_page=100")
+          require(isinstance(reviews, list) and len(reviews) < 100, "Review evidence is incomplete.")
+          decisive = {}
+          for review in reviews:
+              if review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and review["user"]:
+                  decisive[review["user"]["id"]] = review
+          excluded = {pr["user"]["id"], pushed_by}
+          approval = next((review for user_id, review in decisive.items()
+                           if user_id not in excluded and review["state"] == "APPROVED"
+                           and review["user"]["type"] == "User"
+                           and review["author_association"] in ("COLLABORATOR", "MEMBER", "OWNER")
+                           and review["commit_id"] == review_head and review["submitted_at"]
+                           and review["submitted_at"] <= pr["merged_at"]), None)
+          require(approval is not None, "A separate authorized reviewer must approve the exact PR head before merge.")
+          print(f"Verified signed main {head}, merged PR #{number}, review {approval['id']}.")
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          mirror = runner_temp / "release-source.git"
+          public = runner_temp / "verified-pages-site"
+          git_env = {key: value for key, value in os.environ.items() if key != "GH_TOKEN"}
+          git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                         GIT_INDEX_FILE=str(runner_temp / "verified-pages.index"), GIT_TERMINAL_PROMPT="0")
+          subprocess.run(["git", "init", "--quiet", "--bare", str(mirror)], env=git_env, check=True)
+
+          def git(*arguments, data=None):
+              return subprocess.run(["git", *arguments], input=data, cwd=mirror, env=git_env,
+                                    stdout=subprocess.PIPE, check=True).stdout
+
+          git("-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+              "-c", "http.followRedirects=false", "fetch", "--quiet", "--no-tags", "--depth=1",
+              f"https://github.com/{repo}.git", head)
+          require(git("rev-parse", "FETCH_HEAD").decode().strip() == head
+                  and git("rev-parse", "FETCH_HEAD^{tree}").decode().strip() == tree,
+                  "Git returned a different approved commit or tree.")
+
+          entries = []
+          control = set()
+          for row in git("ls-tree", "-lr", "-z", "--full-tree", head).split(b"\0")[:-1]:
+              info, raw_path = row.split(b"\t", 1)
+              mode, kind, oid, size = info.split()
+              path = raw_path.decode("utf-8")
+              require(mode == b"100644" and kind == b"blob", "Unexpected file mode or object type.")
+              if path in control_paths:
+                  control.add(path)
+                  continue
+              require("\\" not in path and all(part and not part.startswith(".") for part in path.split("/")),
+                      "Unexpected path in public content.")
+              entries.append((raw_path, path, oid, int(size)))
+          require(control == control_paths, "Missing expected release control files.")
+          require(len(entries) == 135 and sum(entry[3] for entry in entries) == 49365786,
+                  "Published file count or byte total differs from the frozen inventory.")
+          index = b"".join(b"100644 " + oid + b"\t" + raw_path + b"\0" for raw_path, _, oid, _ in entries)
+          git("update-index", "-z", "--index-info", data=index)
+          require(git("write-tree").decode().strip() == "abb6f31d7b5d6033c9d91a27987727336a6e7315",
+                  "Public content tree differs from the frozen inventory.")
+          public.mkdir(mode=0o700)
+          for _, path, oid, size in entries:
+              blob = git("cat-file", "blob", oid.decode("ascii"))
+              require(len(blob) == size and hashlib.sha1(f"blob {size}\0".encode() + blob).hexdigest().encode() == oid,
+                      "Local Git returned unexpected content.")
+              destination = public / path
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              with destination.open("xb") as stream:
+                  stream.write(blob)
+          print(f"Packaged {len(entries)} public files from frozen tree abb6f31d7b5d6033c9d91a27987727336a6e7315.")
+          PY
+      - name: Upload public files only
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/verified-pages-site
+          retention-days: 3
+
+  deploy:
+    name: Deploy verified Pages artifact
+    needs: package
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'djnaoyaman/azumakagami-images-03' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Confirm the approved main commit is still current
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current="$(curl -q --fail --silent --show-error --proto '=https' --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/git/ref/heads/main" \
+            | jq -er '.object.sha')"
+          test "$current" = "$GITHUB_SHA"
+      - name: Deploy approved artifact to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
